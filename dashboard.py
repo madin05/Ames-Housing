@@ -355,7 +355,7 @@ def page_beranda():
 
     st.divider()
     st.subheader("Preview Dataset Utama (st.dataframe)")
-    st.dataframe(df_raw.head(10), use_container_width=True)
+    st.dataframe(df_raw.head(10), width="stretch")
 
 
 def page_tentang_dataset():
@@ -385,16 +385,16 @@ def page_tentang_dataset():
         col_dt, col_ms = st.columns(2)
         with col_dt:
             st.markdown("#### a. Tipe Data & Nilai Unik Setiap Kolom")
-            st.dataframe(audit_struct["dtype_table"], use_container_width=True, height=320)
+            st.dataframe(audit_struct["dtype_table"], width="stretch", height=320)
         with col_ms:
             st.markdown("#### b. Daftar 27 Kolom yang Memiliki Nilai Kosong (Missing Values)")
-            st.dataframe(audit_struct["missing_table"], use_container_width=True, height=320)
+            st.dataframe(audit_struct["missing_table"], width="stretch", height=320)
 
         st.markdown("#### c. Jumlah Nilai Unik pada 43 Kolom Kategorikal")
-        st.dataframe(audit_struct["categorical_table"], use_container_width=True, height=280)
+        st.dataframe(audit_struct["categorical_table"], width="stretch", height=280)
 
         st.markdown("#### d. Ringkasan Statistik Deskriptif 39 Kolom Numerik")
-        st.dataframe(audit_struct["numeric_descriptive"], use_container_width=True, height=340)
+        st.dataframe(audit_struct["numeric_descriptive"], width="stretch", height=340)
 
     with tab_p2:
         st.subheader("Pemetaan Arti, Peran, & Tindakan Setiap Kolom")
@@ -410,7 +410,7 @@ def page_tentang_dataset():
         )
         st.dataframe(
             mapping_df[mapping_df["Peran Kolom"].isin(peran_filter)],
-            use_container_width=True,
+            width="stretch",
             height=450,
         )
 
@@ -468,7 +468,7 @@ def page_tentang_dataset():
             anomali_partial = df_raw[(df_raw["Gr Liv Area"] > 4000) & (df_raw["SalePrice"] < 300000)][
                 ["PID", "Gr Liv Area", "Overall Qual", "Sale Condition", "SalePrice"]
             ]
-            st.dataframe(anomali_partial, use_container_width=True)
+            st.dataframe(anomali_partial, width="stretch")
 
 # ==============================================================================
 # HALAMAN 2: DIAGNOSTIC EDA & PREPROCESSING (10 MASALAH DIVERIFIKASI)
@@ -622,7 +622,7 @@ def page_diagnostic_eda():
             "Mutual Info (Non-Linear)": mi_scores
         }).round(4)
 
-        st.dataframe(komparasi_m6, use_container_width=True)
+        st.dataframe(komparasi_m6, width="stretch")
 
     # --------------------------------------------------------------------------
     # TAB 4: MASALAH 7 & MASALAH 8
@@ -636,10 +636,10 @@ def page_diagnostic_eda():
         m7_col1, m7_col2 = st.columns(2)
         with m7_col1:
             st.write("**Importance Sebelum Drop `PID` (Tercemar Identitas):**")
-            st.dataframe(pd.Series(tree_sebelum.feature_importances_, index=['PID', 'Gr Liv Area', 'Overall Qual']), use_container_width=True)
+            st.dataframe(pd.Series(tree_sebelum.feature_importances_, index=['PID', 'Gr Liv Area', 'Overall Qual']), width="stretch")
         with m7_col2:
             st.write("**Importance Sesudah Drop `PID` (Murni Fisik):**")
-            st.dataframe(pd.Series(tree_sesudah.feature_importances_, index=['Gr Liv Area', 'Overall Qual']), use_container_width=True)
+            st.dataframe(pd.Series(tree_sesudah.feature_importances_, index=['Gr Liv Area', 'Overall Qual']), width="stretch")
 
         st.divider()
         st.header("Masalah 8: Masking Effect pada Deteksi Outlier Parametrik (Z-Score)")
@@ -669,7 +669,7 @@ def page_diagnostic_eda():
 
         st.write(f"**Mean Global `Gr Liv Area`:** `{mean_global_m9:.2f} sqft`")
         st.write("**Mean Berdasarkan `Bldg Type` (ANOVA p-value = {:.5e}):**".format(p_val_m9))
-        st.dataframe(mean_per_grup_m9.round(2), use_container_width=True)
+        st.dataframe(mean_per_grup_m9.round(2), width="stretch")
 
         st.divider()
         st.header("Masalah 10: Penanganan Outlier Sejati (Dean De Cock) vs True Signal Rumah Mewah")
@@ -806,13 +806,13 @@ def run_integrated_regression_benchmark(df):
             func=np.log1p, inverse_func=np.expm1,
         ),
         param_grid={"regressor__reg__n_neighbors": [5, 7, 11], "regressor__reg__weights": ["uniform", "distance"]},
-        cv=5, scoring="r2", n_jobs=-1,
+        cv=5, scoring="r2", n_jobs=1,
     ).fit(X_train, y_train)
     model_tree = Pipeline([("prep", prep_tree), ("reg", DecisionTreeRegressor(max_depth=10, random_state=42))])
     gs_rf = GridSearchCV(
-        Pipeline([("prep", prep_tree), ("reg", RandomForestRegressor(random_state=42, n_jobs=-1))]),
+        Pipeline([("prep", prep_tree), ("reg", RandomForestRegressor(random_state=42, n_jobs=1))]),
         param_grid={"reg__n_estimators": [100], "reg__max_depth": [12, 18, None]},
-        cv=5, scoring="r2", n_jobs=-1,
+        cv=5, scoring="r2", n_jobs=1,
     ).fit(X_train, y_train)
 
     specs = [
@@ -826,7 +826,7 @@ def run_integrated_regression_benchmark(df):
     rows = []
     for nama, mdl, cv_precomputed, note in specs:
         if cv_precomputed is None:
-            cv_r2 = cross_val_score(mdl, X_train, y_train, cv=5, scoring="r2", n_jobs=-1).mean()
+            cv_r2 = cross_val_score(mdl, X_train, y_train, cv=5, scoring="r2", n_jobs=1).mean()
             mdl.fit(X_train, y_train)
         else:
             cv_r2 = cv_precomputed
@@ -863,7 +863,7 @@ def page_komparasi_ml():
     c_m3.metric("Model Terbaik (Test R²)", f"{best_row['R2 Test']:.4f}", best_row["Paradigma / Algoritma"])
 
     st.subheader("Tabel Ringkasan Performa Model (5-Fold CV & Test Set)")
-    st.dataframe(df_hasil_eval, use_container_width=True)
+    st.dataframe(df_hasil_eval, width="stretch")
 
     st.subheader("Visualisasi Perbandingan Akurasi (CV vs Test R²) & Galat (RMSE)")
     fig_eval, axes_eval = plt.subplots(1, 2, figsize=(14, 5))
@@ -915,7 +915,7 @@ def train_simulator_models(_X_reg, _y_reg, _X_clf, _y_clf, num_skewed, num_regul
         "Random Forest Regressor (Tuned: n_estimators=100, max_depth=None)": TransformedTargetRegressor(
             regressor=Pipeline([
                 ("prep", prep_tree),
-                ("reg", RandomForestRegressor(n_estimators=100, max_depth=None, random_state=42, n_jobs=-1)),
+                ("reg", RandomForestRegressor(n_estimators=100, max_depth=None, random_state=42, n_jobs=1)),
             ]),
             func=np.log1p,
             inverse_func=np.expm1,
@@ -952,7 +952,7 @@ def train_simulator_models(_X_reg, _y_reg, _X_clf, _y_clf, num_skewed, num_regul
         ]).fit(_X_clf, _y_clf),
         "Cost-Sensitive Random Forest (F1 Terbaik: 0.8000)": Pipeline([
             ("prep", prep_clf_tree),
-            ("clf", RandomForestClassifier(n_estimators=200, class_weight="balanced", random_state=42, n_jobs=-1)),
+            ("clf", RandomForestClassifier(n_estimators=200, class_weight="balanced", random_state=42, n_jobs=1)),
         ]).fit(_X_clf, _y_clf),
     }
 
@@ -1071,7 +1071,7 @@ def page_simulator():
                 "Keputusan": pred_label,
             })
 
-        st.dataframe(pd.DataFrame(audit_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(audit_rows), width="stretch", hide_index=True)
 
 
 # ==============================================================================
@@ -1135,9 +1135,9 @@ def run_accuracy_paradox_experiment(df):
     pipe_under = ImbPipeline([("prep", prep_cls), ("under", RandomUnderSampler(random_state=42)), ("clf", LogisticRegression(max_iter=1000, random_state=42))])
     pipe_smote = ImbPipeline([("prep", prep_cls), ("smote", SMOTE(random_state=42)), ("clf", LogisticRegression(max_iter=1000, random_state=42))])
     pipe_bal_lr = Pipeline([("prep", prep_cls), ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42))])
-    pipe_bal_rf = Pipeline([("prep", prep_cls), ("clf", RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=42, n_jobs=-1))])
+    pipe_bal_rf = Pipeline([("prep", prep_cls), ("clf", RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=42, n_jobs=1))])
 
-    oof_proba_base = cross_val_predict(pipe_base, X_tr, y_tr, cv=cv_strat, method="predict_proba", n_jobs=-1)[:, 1]
+    oof_proba_base = cross_val_predict(pipe_base, X_tr, y_tr, cv=cv_strat, method="predict_proba", n_jobs=1)[:, 1]
     best_thr_base, df_thr_base = threshold_tuning(y_tr, oof_proba_base)
 
     models_cfg = [
@@ -1222,7 +1222,7 @@ def page_accuracy_paradox():
             "**Asimetri Kerugian Nyata:** **Error Tipe II (`FN`)** — rumah ultra-mewah lolos tidak terdeteksi — berisiko "
             "*undervaluation* ratusan ribu dolar, jauh lebih mahal daripada **Error Tipe I (`FP`)** (sekadar inspeksi appraisal tambahan)."
         )
-        st.dataframe(df_eval, use_container_width=True)
+        st.dataframe(df_eval, width="stretch")
 
         fig_ap1, ax_ap1 = plt.subplots(figsize=(12, 4.5))
         short_names = ["Dummy\n(Malas)", "Base\n(0.50)", "Under\nSamp", "SMOTE\nPipe", "Cost\nLogReg", "Cost\nRF", f"Thr\n({res['best_thr_base']:.2f})"]

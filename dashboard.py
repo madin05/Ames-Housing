@@ -52,7 +52,7 @@ warnings.filterwarnings("ignore")
 # ==============================================================================
 st.set_page_config(
     page_title="Ames Housing ML & EDA Engine",
-    page_icon=":material/home:",
+    page_icon="assets/favicon.png",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -339,7 +339,7 @@ def get_dataset_structure_audit(df):
 # DEFINISI HALAMAN-HALAMAN MODUL
 # ==============================================================================
 def page_beranda():
-    st.title("Dashboard Analisis Properti & Machine Learning Ames Housing")
+    st.title(":material/home: Dashboard Analisis Properti & Machine Learning Ames Housing")
     st.markdown(
         "Aplikasi ini mengimplementasikan **framework Streamlit** untuk mendiagnosis 12 masalah utama *data preprocessing*, "
         "melakukan *feature engineering*, reduksi dimensi, dan membandingkan **3 paradigma algoritma Machine Learning**."
@@ -473,7 +473,7 @@ def page_tentang_dataset():
 # HALAMAN 2: DIAGNOSTIC EDA & PREPROCESSING (10 MASALAH DIVERIFIKASI)
 # ==============================================================================
 def page_diagnostic_eda():
-    st.title("Diagnosa & Solusi Preprocessing Data (Masalah 1 - 10)")
+    st.title(":material/bar_chart: Diagnosa & Solusi Preprocessing Data (Masalah 1 - 10)")
     st.caption("Eksplorasi mendalam terkait kebocoran data, skewness, imputasi, VIF, dan penanganan outlier.")
 
     tab1, tab2, tab3, tab4, tab5 = st.tabs([
@@ -680,7 +680,7 @@ def page_diagnostic_eda():
 # HALAMAN 3: REDUKSI DIMENSI BERBASIS PROYEKSI ORTOGONAL (PCA)
 # ==============================================================================
 def page_pca():
-    st.title("Reduksi Dimensi Proyeksi Ortogonal (PCA)")
+    st.title(":material/scatter_plot: Reduksi Dimensi Proyeksi Ortogonal (PCA)")
     st.markdown("Mengompresi fitur berkorelasi tinggi menjadi komponen utama yang saling **ortogonal (korelasi r ≈ 0)**.")
 
     outlier_anomali_mask = (df_raw['Gr Liv Area'] > 4000) & (df_raw['SalePrice'] < 300000)
@@ -840,7 +840,7 @@ def run_integrated_regression_benchmark(df):
 # HALAMAN 4: KOMPARASI 3 PARADIGMA ML (PIPELINE TERINTEGRASI)
 # ==============================================================================
 def page_komparasi_ml():
-    st.title("Komparasi 3 Paradigma Algoritma Supervised Learning")
+    st.title(":material/smart_toy: Komparasi 3 Paradigma Algoritma Supervised Learning")
     st.markdown(
         "Evaluasi pipeline regresi terintegrasi (**Feature Engineering** + **5 Fitur Kategorikal** + **`KNNImputer`** "
         "+ mitigasi VIF + opsi **PCA 95%** + **5-Fold Cross-Validation & `GridSearchCV`**) lintas 3 paradigma."
@@ -886,97 +886,217 @@ def page_komparasi_ml():
 # ==============================================================================
 @st.cache_resource
 def train_simulator_models(df):
-    outlier_anomali_mask = (df["Gr Liv Area"] > 4000) & (df["SalePrice"] < 300000)
-    df_clean = df[~outlier_anomali_mask].copy().reset_index(drop=True)
-    fitur_numerik = ["Overall Qual", "Gr Liv Area", "Total Bsmt SF", "Garage Area", "1st Flr SF", "Year Built", "Lot Area"]
-    X = df_clean[fitur_numerik]
-    y = df_clean["SalePrice"]
+    """Latih model regresi terintegrasi (M12) & classifier imbalanced (M13) untuk simulator."""
+    df_clean = prepare_engineered_ames(df)
+    num_skewed = ["Lot Area", "Gr Liv Area", "Total Bsmt SF", "Total_SF"]
+    num_reguler = [
+        "Overall Qual", "Garage Area", "Lot Frontage",
+        "House_Age", "Remod_Age", "Full Bath", "TotRms AbvGrd", "Lot_Frontage_Missing",
+    ]
+    cat_reg = ["Neighborhood", "Bldg Type", "Exter Qual", "Kitchen Qual", "Sale Condition"]
+    cat_cls = ["Neighborhood", "Bldg Type", "Exter Qual", "Kitchen Qual"]
 
-    # 1. Model Champion: Random Forest
+    X_reg = df_clean[num_skewed + num_reguler + cat_reg]
+    y_reg = df_clean["SalePrice"]
+
+    prep_lin_knn = build_ames_preprocessor(num_skewed, num_reguler, cat_reg, tree_mode=False)
+    prep_tree = build_ames_preprocessor(num_skewed, num_reguler, cat_reg, tree_mode=True)
+
     model_rf = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("reg", RandomForestRegressor(n_estimators=100, max_depth=15, random_state=42, n_jobs=-1))
-    ])
-    model_rf.fit(X, y)
+        ("prep", prep_tree),
+        ("reg", RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=-1)),
+    ]).fit(X_reg, y_reg)
 
-    # 2. Model Parametrik: Linear Regression + Preprocessing Lengkap (Yeo-Johnson + Scaler + Log1p)
-    fitur_skewed = ["Lot Area", "Gr Liv Area", "Total Bsmt SF"]
-    fitur_reguler = [f for f in fitur_numerik if f not in fitur_skewed]
-    preprocessor_linear = ColumnTransformer(
-        transformers=[
-            ("skew_transformer", Pipeline([
-                ("imputer", SimpleImputer(strategy="median")),
-                ("yeo_johnson", PowerTransformer(method="yeo-johnson"))
-            ]), fitur_skewed),
-            ("reguler_scaler", Pipeline([
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler())
-            ]), fitur_reguler)
-        ]
-    )
     model_lr = TransformedTargetRegressor(
-        regressor=Pipeline([("prep", preprocessor_linear), ("reg", LinearRegression())]),
-        func=np.log1p, inverse_func=np.expm1
-    )
-    model_lr.fit(X, y)
+        regressor=Pipeline([("prep", prep_lin_knn), ("reg", LinearRegression())]),
+        func=np.log1p, inverse_func=np.expm1,
+    ).fit(X_reg, y_reg)
 
-    return model_rf, model_lr
+    model_knn = TransformedTargetRegressor(
+        regressor=Pipeline([("prep", prep_lin_knn), ("reg", KNeighborsRegressor(n_neighbors=7, weights="distance"))]),
+        func=np.log1p, inverse_func=np.expm1,
+    ).fit(X_reg, y_reg)
+
+    # Classifier Accuracy Paradox (Studi Kasus Imbalanced): Screening Properti Ultra-Mewah (>= $450,000)
+    prep_cls = build_ames_preprocessor(num_skewed, num_reguler, cat_cls, tree_mode=False)
+    X_cls = df_clean[num_skewed + num_reguler + cat_cls]
+    y_cls = (df_clean["SalePrice"] >= 450000).astype(int)
+    model_luxury_cls = Pipeline([
+        ("prep", prep_cls),
+        ("clf", RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=42, n_jobs=-1)),
+    ]).fit(X_cls, y_cls)
+
+    return model_rf, model_lr, model_knn, model_luxury_cls, cat_cls
 
 
 def page_simulator():
-    st.title("Simulator Valuasi Real-Time Harga Rumah Ames")
-    st.markdown("Masukkan karakteristik rumah untuk mendapatkan estimasi harga seketika dari model terlatih.")
-
-    model_rf_final, model_lr_final = train_simulator_models(df_raw)
-
-    pilihan_model = st.selectbox(
-        "Pilih Algoritma Prediksi:",
-        [
-            "Random Forest Regressor (Champion Model - Non-Linear)",
-            "Linear Regression (Pipeline Yeo-Johnson + StandardScaler + Log1p Target)"
-        ]
+    st.title(":material/tune: Simulator Valuasi Real-Time Harga Rumah Ames")
+    st.markdown(
+        "Terhubung penuh dengan **pipeline pemodelan regresi terintegrasi** — termasuk *Feature Engineering*, "
+        "`KNNImputer`, *One-Hot Encoding*, dan **Screening Ultra-Mewah (Imbalanced Classification)**."
     )
 
+    model_rf_final, model_lr_final, model_knn_final, model_luxury_cls, cls_cat_cols = train_simulator_models(df_raw)
+
+    pilihan_model = st.selectbox(
+        "Pilih Algoritma Prediksi (Pipeline Terintegrasi):",
+        [
+            "Linear Regression (Full+Cat + Yeo-Johnson + Log1p Target)",
+            "Random Forest Regressor (Tuned - Non-Linear)",
+            "K-NN Regressor (Tuned: k=7, distance)",
+        ],
+        help="Pilih salah satu model regresi yang sudah terintegrasi dengan fitur kategorikal, KNNImputer, dan feature engineering.",
+    )
+
+    neighborhood_opts = sorted(df_raw["Neighborhood"].dropna().unique().tolist())
+    bldg_opts = sorted(df_raw["Bldg Type"].dropna().unique().tolist())
+    sale_cond_opts = sorted(df_raw["Sale Condition"].dropna().unique().tolist())
+    qual_opts = ["Ex", "Gd", "TA", "Fa"]
+
     with st.form(key="form_simulasi_harga"):
-        st.subheader("Input Spesifikasi Properti")
+        st.subheader("Input Utama Spesifikasi Properti")
         col_in1, col_in2 = st.columns(2)
 
         with col_in1:
-            overall_qual = st.slider("Skala Kualitas Keseluruhan (Overall Qual 1-10):", 1, 10, 7)
-            gr_liv_area = st.number_input("Luas Area Tinggal Atas Tanah (Gr Liv Area sqft):", min_value=300, max_value=5000, value=1500, step=50)
-            total_bsmt_sf = st.number_input("Luas Basement (Total Bsmt SF sqft):", min_value=0, max_value=3000, value=900, step=50)
-            first_flr_sf = st.number_input("Luas Lantai Pertama (1st Flr SF sqft):", min_value=300, max_value=3000, value=1000, step=50)
+            overall_qual = st.slider(
+                "Kualitas Keseluruhan (Overall Qual 1–10):",
+                1, 10, 7,
+                help="Penilaian kualitas material dan finishing rumah (1 = sangat buruk, 10 = sangat mewah; korelasi r = 0.80 dengan harga).",
+            )
+            gr_liv_area = st.number_input(
+                "Luas Hunian Atas Tanah (Gr Liv Area sqft):",
+                min_value=300, max_value=5000, value=1500, step=50,
+                help="Luas area tinggal di atas permukaan tanah (sqft). Otomatis digabung dengan Basement menjadi fitur Total_SF.",
+            )
+            total_bsmt_sf = st.number_input(
+                "Luas Basement (Total Bsmt SF sqft):",
+                min_value=0, max_value=3000, value=900, step=50,
+                help="Total luas ruang bawah tanah / basement (sqft). Isi 0 jika properti tidak memiliki basement.",
+            )
+            garage_area = st.number_input(
+                "Luas Garasi (Garage Area sqft):",
+                min_value=0, max_value=1500, value=480, step=20,
+                help="Luas garasi dalam satuan square feet (sqft). Isi 0 jika rumah tidak memiliki garasi.",
+            )
 
         with col_in2:
-            garage_area = st.number_input("Luas Garasi (Garage Area sqft):", min_value=0, max_value=1500, value=480, step=20)
-            year_built = st.slider("Tahun Konstruksi Bangunan (Year Built):", 1872, 2010, 2003)
-            lot_area = st.number_input("Luas Tanah (Lot Area sqft):", min_value=1000, max_value=100000, value=9500, step=100)
+            year_built = st.slider(
+                "Tahun Konstruksi Awal (Year Built):",
+                1872, 2010, 2003,
+                help="Tahun pertama kali bangunan selesai dibangun. Dipakai menghitung fitur turunan House_Age.",
+            )
+            lot_area = st.number_input(
+                "Luas Tanah (Lot Area sqft):",
+                min_value=1000, max_value=100000, value=9500, step=100,
+                help="Luas total kavling tanah properti (sqft). Distribusi ekstrem akan dikompresi dengan Yeo-Johnson.",
+            )
+            neighborhood = st.selectbox(
+                "Wilayah / Lingkungan (Neighborhood):",
+                neighborhood_opts,
+                index=neighborhood_opts.index("CollgCr") if "CollgCr" in neighborhood_opts else 0,
+                help="Lokasi area tempat tinggal di Kota Ames, Iowa (28 wilayah; faktor spasial utama pembentuk harga).",
+            )
+
+        with st.expander("Opsi Lanjutan / Detail Tambahan (Opsional — Sudah Terisi Nilai Default)"):
+            col_adv1, col_adv2 = st.columns(2)
+            with col_adv1:
+                lot_frontage = st.number_input(
+                    "Lebar Muka Jalan (Lot Frontage feet):",
+                    min_value=20, max_value=300, value=70, step=5,
+                    help="Panjang sisi depan properti yang terhubung langsung ke jalan dalam satuan feet.",
+                )
+                full_bath = st.slider(
+                    "Jumlah Kamar Mandi Penuh (Full Bath):",
+                    0, 4, 2,
+                    help="Jumlah kamar mandi lengkap (wastafel, toilet, bak/shower) di atas permukaan tanah.",
+                )
+                tot_rms = st.slider(
+                    "Total Ruangan Atas Tanah (TotRms AbvGrd):",
+                    2, 14, 7,
+                    help="Total ruangan di atas permukaan tanah (tidak termasuk kamar mandi).",
+                )
+                year_remod = st.slider(
+                    "Tahun Renovasi Terakhir (Year Remod/Add):",
+                    1950, 2010, 2004,
+                    help="Tahun renovasi/penambahan terakhir (samakan dengan Year Built jika belum pernah direnovasi). Membentuk Remod_Age.",
+                )
+            with col_adv2:
+                yr_sold = st.slider(
+                    "Tahun Penjualan (Yr Sold):",
+                    2006, 2010, 2009,
+                    help="Tahun transaksi penjualan rumah (rentang dataset 2006–2010) untuk menghitung usia bangunan saat terjual.",
+                )
+                bldg_type = st.selectbox(
+                    "Tipe Bangunan (Bldg Type):",
+                    bldg_opts,
+                    index=bldg_opts.index("1Fam") if "1Fam" in bldg_opts else 0,
+                    help="Jenis hunian: 1Fam (rumah tunggal), TwnhsE/Twnhs (townhouse), Duplex, atau 2fmCon.",
+                )
+                exter_qual = st.selectbox(
+                    "Kualitas Eksterior (Exter Qual):",
+                    qual_opts, index=1,
+                    help="Kualitas material luar bangunan: Ex (Excellent), Gd (Good), TA (Typical/Average), Fa (Fair).",
+                )
+                kitchen_qual = st.selectbox(
+                    "Kualitas Dapur (Kitchen Qual):",
+                    qual_opts, index=1,
+                    help="Kualitas finishing dapur: Ex (Excellent), Gd (Good), TA (Typical/Average), Fa (Fair).",
+                )
+                sale_condition = st.selectbox(
+                    "Kondisi Penjualan (Sale Condition):",
+                    sale_cond_opts,
+                    index=sale_cond_opts.index("Normal") if "Normal" in sale_cond_opts else 0,
+                    help="Status transaksi: Normal (standar), Partial (rumah baru belum selesai), Abnorml (lelang/foreclosure), dll.",
+                )
 
         submit_simulasi = st.form_submit_button(label="Jalankan Estimasi Harga Properti")
 
     if submit_simulasi:
         data_input = pd.DataFrame([{
-            "Overall Qual": overall_qual,
+            "Lot Area": lot_area,
             "Gr Liv Area": gr_liv_area,
             "Total Bsmt SF": total_bsmt_sf,
+            "Total_SF": gr_liv_area + total_bsmt_sf,
+            "Overall Qual": overall_qual,
             "Garage Area": garage_area,
-            "1st Flr SF": first_flr_sf,
-            "Year Built": year_built,
-            "Lot Area": lot_area
+            "Lot Frontage": lot_frontage,
+            "House_Age": yr_sold - year_built,
+            "Remod_Age": yr_sold - year_remod,
+            "Full Bath": full_bath,
+            "TotRms AbvGrd": tot_rms,
+            "Lot_Frontage_Missing": 0,
+            "Neighborhood": neighborhood,
+            "Bldg Type": bldg_type,
+            "Exter Qual": exter_qual,
+            "Kitchen Qual": kitchen_qual,
+            "Sale Condition": sale_condition,
         }])
 
-        model_aktif = model_rf_final if "Random Forest" in pilihan_model else model_lr_final
+        if "Linear Regression" in pilihan_model:
+            model_aktif = model_lr_final
+        elif "Random Forest" in pilihan_model:
+            model_aktif = model_rf_final
+        else:
+            model_aktif = model_knn_final
+
         prediksi_val = model_aktif.predict(data_input)[0]
+        cls_cols = [c for c in data_input.columns if c != "Sale Condition"]
+        prob_luxury = float(model_luxury_cls.predict_proba(data_input[cls_cols])[0, 1])
 
-        st.success(f"### Estimasi Valuasi Harga Jual Rumah: ${prediksi_val:,.2f}")
-        st.caption(f"Diprediksi menggunakan: **{pilihan_model}**")
+        res_c1, res_c2 = st.columns(2)
+        res_c1.success(f"### Estimasi Harga Jual: ${prediksi_val:,.2f}")
+        if prob_luxury >= 0.50:
+            res_c2.warning(f"### Screening Ultra-Mewah (≥ $450k): **{prob_luxury*100:.1f}%** (Terdeteksi)")
+        else:
+            res_c2.info(f"### Screening Ultra-Mewah (≥ $450k): **{prob_luxury*100:.1f}%** (Reguler)")
+        st.caption(f"Model Regresi: **{pilihan_model}** | Classifier Screening: **Cost-Sensitive Random Forest (Imbalanced ML)**")
 
-        st.subheader("Ringkasan Spesifikasi Input:")
+        st.subheader("Ringkasan Spesifikasi & Fitur Turunan Input:")
         st.dataframe(data_input, use_container_width=True)
 
 
 # ==============================================================================
-# HALAMAN 4B: THE ACCURACY PARADOX & IMBALANCED CLASSIFICATION (MASALAH 13)
+# HALAMAN 4B: STUDI KASUS THE ACCURACY PARADOX & IMBALANCED CLASSIFICATION
 # ==============================================================================
 def threshold_tuning(y_true, y_proba):
     """Mencari threshold optimal pemaksimal F1-Score secara otomatis."""
@@ -1112,9 +1232,9 @@ def page_accuracy_paradox():
     m4.metric("Optimal Threshold (OOF)", f"t = {res['best_thr_base']:.2f}", "Baseline LogReg + predict_proba")
 
     tab_ap1, tab_ap2, tab_ap3 = st.tabs([
-        ":material/analytics: 1. Ilusi Akurasi & 3 Pilar Solusi",
-        ":material/security: 2. Audit Leakage SMOTE & ROC vs PR",
-        ":material/tune: 3. Threshold Tuning Interaktif",
+        ":material/analytics: Ilusi Akurasi & 3 Pilar Solusi",
+        ":material/security: Audit Leakage SMOTE & ROC vs PR",
+        ":material/tune: Threshold Tuning Interaktif",
     ])
 
     with tab_ap1:

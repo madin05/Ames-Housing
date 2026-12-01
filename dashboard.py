@@ -10,16 +10,40 @@ import streamlit as st
 
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.decomposition import PCA
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.feature_selection import mutual_info_regression
 from sklearn.impute import KNNImputer, SimpleImputer
-from sklearn.linear_model import LinearRegression
-from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
-from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    balanced_accuracy_score,
+    confusion_matrix,
+    f1_score,
+    mean_absolute_error,
+    precision_recall_curve,
+    precision_score,
+    r2_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+    root_mean_squared_error,
+)
+from sklearn.model_selection import (
+    GridSearchCV,
+    StratifiedKFold,
+    cross_val_predict,
+    cross_val_score,
+    train_test_split,
+)
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import PowerTransformer, RobustScaler, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, PowerTransformer, RobustScaler, StandardScaler
 from sklearn.tree import DecisionTreeRegressor
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
+from imblearn.under_sampling import RandomUnderSampler
 
 warnings.filterwarnings("ignore")
 
@@ -697,24 +721,188 @@ def page_pca():
     st.pyplot(fig_scree)
 
 # ==============================================================================
-# HALAMAN 4: KOMPARASI 3 PARADIGMA ML
+# SHARED FEATURE ENGINEERING & PREPROCESSING HELPERS (M12 & M13)
+# ==============================================================================
+def prepare_engineered_ames(df):
+    """Filter 3 anomali penjualan parsial & bentuk fitur turunan berbasis domain."""
+    outlier_anomali_mask = (df["Gr Liv Area"] > 4000) & (df["SalePrice"] < 300000)
+    df_clean = df[~outlier_anomali_mask].copy().reset_index(drop=True)
+    df_clean["House_Age"] = df_clean["Yr Sold"] - df_clean["Year Built"]
+    df_clean["Remod_Age"] = df_clean["Yr Sold"] - df_clean["Year Remod/Add"]
+    df_clean["Total_SF"] = df_clean["Gr Liv Area"] + df_clean["Total Bsmt SF"].fillna(0)
+    df_clean["Lot_Frontage_Missing"] = df_clean["Lot Frontage"].isna().astype(int)
+    return df_clean
+
+
+def build_ames_preprocessor(num_skewed, num_reguler, cat_fitur, tree_mode=False):
+    """Bangun ColumnTransformer terintegrasi dengan KNNImputer + OneHotEncoder."""
+    cat_pipe = Pipeline([
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+    ])
+    if tree_mode:
+        return ColumnTransformer(
+            transformers=[
+                ("num_imputer", KNNImputer(n_neighbors=5), num_skewed + num_reguler),
+                ("cat_encoder", cat_pipe, cat_fitur),
+            ]
+        )
+    return ColumnTransformer(
+        transformers=[
+            ("skew_transformer", Pipeline([
+                ("imputer", KNNImputer(n_neighbors=5)),
+                ("yeo_johnson", PowerTransformer(method="yeo-johnson")),
+            ]), num_skewed),
+            ("reguler_scaler", Pipeline([
+                ("imputer", KNNImputer(n_neighbors=5)),
+                ("scaler", StandardScaler()),
+            ]), num_reguler),
+            ("cat_encoder", cat_pipe, cat_fitur),
+        ]
+    )
+
+
+@st.cache_data
+def run_integrated_regression_benchmark(df):
+    """Jalankan pipeline regresi terintegrasi (FE + Kategorikal + CV + GridSearchCV)."""
+    df_reg = prepare_engineered_ames(df)
+    num_skewed = ["Lot Area", "Gr Liv Area", "Total Bsmt SF", "Total_SF"]
+    num_reguler = [
+        "Overall Qual", "Garage Area", "Lot Frontage",
+        "House_Age", "Remod_Age", "Full Bath", "TotRms AbvGrd", "Lot_Frontage_Missing",
+    ]
+    cat_fitur = ["Neighborhood", "Bldg Type", "Exter Qual", "Kitchen Qual", "Sale Condition"]
+
+    X = df_reg[num_skewed + num_reguler + cat_fitur]
+    y = df_reg["SalePrice"]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    prep_lin_knn = build_ames_preprocessor(num_skewed, num_reguler, cat_fitur, tree_mode=False)
+    prep_tree = build_ames_preprocessor(num_skewed, num_reguler, cat_fitur, tree_mode=True)
+
+    model_linear = TransformedTargetRegressor(
+        regressor=Pipeline([("prep", prep_lin_knn), ("reg", LinearRegression())]),
+        func=np.log1p, inverse_func=np.expm1,
+    )
+    model_linear_pca = TransformedTargetRegressor(
+        regressor=Pipeline([
+            ("prep", prep_lin_knn),
+            ("pca", PCA(n_components=0.95, random_state=42)),
+            ("reg", LinearRegression()),
+        ]),
+        func=np.log1p, inverse_func=np.expm1,
+    )
+    gs_knn = GridSearchCV(
+        TransformedTargetRegressor(
+            regressor=Pipeline([("prep", prep_lin_knn), ("reg", KNeighborsRegressor())]),
+            func=np.log1p, inverse_func=np.expm1,
+        ),
+        param_grid={"regressor__reg__n_neighbors": [5, 7, 11], "regressor__reg__weights": ["uniform", "distance"]},
+        cv=5, scoring="r2", n_jobs=-1,
+    ).fit(X_train, y_train)
+    model_tree = Pipeline([("prep", prep_tree), ("reg", DecisionTreeRegressor(max_depth=10, random_state=42))])
+    gs_rf = GridSearchCV(
+        Pipeline([("prep", prep_tree), ("reg", RandomForestRegressor(random_state=42, n_jobs=-1))]),
+        param_grid={"reg__n_estimators": [100], "reg__max_depth": [12, 18, None]},
+        cv=5, scoring="r2", n_jobs=-1,
+    ).fit(X_train, y_train)
+
+    specs = [
+        ("1. Linear Regression (Full+Cat)", model_linear, None, "Default + Log1p Target"),
+        ("2. Linear Regression + PCA (95%)", model_linear_pca, None, "PCA n_components=0.95"),
+        ("3. K-NN (Tuned)", gs_knn.best_estimator_, gs_knn.best_score_, str(gs_knn.best_params_)),
+        ("4. Decision Tree", model_tree, None, "max_depth=10"),
+        ("5. Random Forest (Tuned)", gs_rf.best_estimator_, gs_rf.best_score_, str(gs_rf.best_params_)),
+    ]
+
+    rows = []
+    for nama, mdl, cv_precomputed, note in specs:
+        if cv_precomputed is None:
+            cv_r2 = cross_val_score(mdl, X_train, y_train, cv=5, scoring="r2", n_jobs=-1).mean()
+            mdl.fit(X_train, y_train)
+        else:
+            cv_r2 = cv_precomputed
+        y_tr_pred = mdl.predict(X_train)
+        y_ts_pred = mdl.predict(X_test)
+        rows.append({
+            "Paradigma / Algoritma": nama,
+            "CV R2 (5-Fold)": round(float(cv_r2), 4),
+            "R2 Train": round(float(r2_score(y_train, y_tr_pred)), 4),
+            "R2 Test": round(float(r2_score(y_test, y_ts_pred)), 4),
+            "RMSE ($)": round(float(root_mean_squared_error(y_test, y_ts_pred)), 2),
+            "MAE ($)": round(float(mean_absolute_error(y_test, y_ts_pred)), 2),
+            "Konfigurasi": note,
+        })
+    return pd.DataFrame(rows), len(num_skewed + num_reguler), len(cat_fitur)
+
+
+# ==============================================================================
+# HALAMAN 4: KOMPARASI 3 PARADIGMA ML (PIPELINE TERINTEGRASI)
 # ==============================================================================
 def page_komparasi_ml():
     st.title("Komparasi 3 Paradigma Algoritma Supervised Learning")
-    st.markdown("Evaluasi performa model Parametrik Linear vs Berbasis Jarak (K-NN) vs Berbasis Pohon (Decision Tree & Random Forest).")
+    st.markdown(
+        "Evaluasi pipeline regresi terintegrasi (**Feature Engineering** + **5 Fitur Kategorikal** + **`KNNImputer`** "
+        "+ mitigasi VIF + opsi **PCA 95%** + **5-Fold Cross-Validation & `GridSearchCV`**) lintas 3 paradigma."
+    )
 
-    outlier_anomali_mask = (df_raw['Gr Liv Area'] > 4000) & (df_raw['SalePrice'] < 300000)
-    df_clean = df_raw[~outlier_anomali_mask].copy().reset_index(drop=True)
+    df_hasil_eval, n_num, n_cat = run_integrated_regression_benchmark(df_raw)
 
+    c_m1, c_m2, c_m3 = st.columns(3)
+    c_m1.metric("Fitur Numerik & Turunan", f"{n_num} Fitur", "1st Flr SF didrop (VIF tinggi)")
+    c_m2.metric("Fitur Kategorikal (OHE)", f"{n_cat} Kolom", "Neighborhood, Bldg Type, Kualitas, Kondisi")
+    best_row = df_hasil_eval.loc[df_hasil_eval["R2 Test"].idxmax()]
+    c_m3.metric("Model Terbaik (Test R²)", f"{best_row['R2 Test']:.4f}", best_row["Paradigma / Algoritma"])
+
+    st.subheader("Tabel Ringkasan Performa Model (5-Fold CV & Test Set)")
+    st.dataframe(df_hasil_eval, use_container_width=True)
+
+    st.subheader("Visualisasi Perbandingan Akurasi (CV vs Test R²) & Galat (RMSE)")
+    fig_eval, axes_eval = plt.subplots(1, 2, figsize=(14, 5))
+
+    labels_short = ["Linear\n(Full+Cat)", "Linear\n+PCA", "K-NN\n(Tuned)", "Decision\nTree", "Random\nForest"]
+    x_pos = np.arange(len(df_hasil_eval))
+    bar_w = 0.35
+    axes_eval[0].bar(x_pos - bar_w / 2, df_hasil_eval["CV R2 (5-Fold)"], width=bar_w, label="5-Fold CV R²", color="#2980b9", alpha=0.85)
+    axes_eval[0].bar(x_pos + bar_w / 2, df_hasil_eval["R2 Test"], width=bar_w, label="Test R²", color="#27ae60", alpha=0.85)
+    axes_eval[0].set_xticks(x_pos)
+    axes_eval[0].set_xticklabels(labels_short, fontsize=9, fontweight="bold")
+    axes_eval[0].set_ylabel("R² Score")
+    axes_eval[0].set_title("Komparasi Akurasi (5-Fold CV vs Test R²)", fontweight="bold")
+    axes_eval[0].set_ylim(0.75, 0.98)
+    axes_eval[0].legend(loc="lower right")
+    axes_eval[0].grid(axis="y", linestyle=":")
+
+    axes_eval[1].bar(labels_short, df_hasil_eval["RMSE ($)"], color=["#e74c3c", "#e67e22", "#f39c12", "#9b59b6", "#1abc9c"], alpha=0.85)
+    axes_eval[1].set_ylabel("RMSE ($)")
+    axes_eval[1].set_title("Komparasi Galat Rata-rata (RMSE $)", fontweight="bold")
+    axes_eval[1].grid(axis="y", linestyle=":")
+
+    plt.tight_layout()
+    st.pyplot(fig_eval)
+
+# ==============================================================================
+# HALAMAN 5: SIMULATOR PREDIKSI HARGA REAL-TIME (BAB 2.5 & BAB 2.8)
+# ==============================================================================
+@st.cache_resource
+def train_simulator_models(df):
+    outlier_anomali_mask = (df["Gr Liv Area"] > 4000) & (df["SalePrice"] < 300000)
+    df_clean = df[~outlier_anomali_mask].copy().reset_index(drop=True)
     fitur_numerik = ["Overall Qual", "Gr Liv Area", "Total Bsmt SF", "Garage Area", "1st Flr SF", "Year Built", "Lot Area"]
     X = df_clean[fitur_numerik]
     y = df_clean["SalePrice"]
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 
+    # 1. Model Champion: Random Forest
+    model_rf = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("reg", RandomForestRegressor(n_estimators=100, max_depth=15, random_state=42, n_jobs=-1))
+    ])
+    model_rf.fit(X, y)
+
+    # 2. Model Parametrik: Linear Regression + Preprocessing Lengkap (Yeo-Johnson + Scaler + Log1p)
     fitur_skewed = ["Lot Area", "Gr Liv Area", "Total Bsmt SF"]
     fitur_reguler = [f for f in fitur_numerik if f not in fitur_skewed]
-
-    preprocessor_linear_knn = ColumnTransformer(
+    preprocessor_linear = ColumnTransformer(
         transformers=[
             ("skew_transformer", Pipeline([
                 ("imputer", SimpleImputer(strategy="median")),
@@ -726,90 +914,29 @@ def page_komparasi_ml():
             ]), fitur_reguler)
         ]
     )
-    preprocessor_tree = SimpleImputer(strategy="median")
-
-    # Construct Models
-    model_linear = TransformedTargetRegressor(
-        regressor=Pipeline([("prep", preprocessor_linear_knn), ("reg", LinearRegression())]),
+    model_lr = TransformedTargetRegressor(
+        regressor=Pipeline([("prep", preprocessor_linear), ("reg", LinearRegression())]),
         func=np.log1p, inverse_func=np.expm1
     )
-    model_knn = TransformedTargetRegressor(
-        regressor=Pipeline([("prep", preprocessor_linear_knn), ("reg", KNeighborsRegressor(n_neighbors=5))]),
-        func=np.log1p, inverse_func=np.expm1
-    )
-    model_tree = Pipeline([("prep", preprocessor_tree), ("reg", DecisionTreeRegressor(max_depth=10, random_state=42))])
-    model_rf = Pipeline([("prep", preprocessor_tree), ("reg", RandomForestRegressor(n_estimators=100, max_depth=15, random_state=42, n_jobs=-1))])
+    model_lr.fit(X, y)
 
-    daftar_paradigma = {
-        "1. Parametrik Linear (Linear Regression)": model_linear,
-        "2. Berbasis Jarak (K-Nearest Neighbors)": model_knn,
-        "3. Berbasis Pohon (Decision Tree)": model_tree,
-        "4. Tree Ensemble (Random Forest)": model_rf
-    }
+    return model_rf, model_lr
 
-    hasil_eval = []
-    for nama, mdl in daftar_paradigma.items():
-        mdl.fit(X_train, y_train)
-        y_tr_pred = mdl.predict(X_train)
-        y_ts_pred = mdl.predict(X_test)
-        hasil_eval.append({
-            "Paradigma / Algoritma": nama,
-            "R2 Train": round(r2_score(y_train, y_tr_pred), 4),
-            "R2 Test": round(r2_score(y_test, y_ts_pred), 4),
-            "RMSE ($)": round(root_mean_squared_error(y_test, y_ts_pred), 2),
-            "MAE ($)": round(mean_absolute_error(y_test, y_ts_pred), 2)
-        })
 
-    df_hasil_eval = pd.DataFrame(hasil_eval)
-
-    # BAB 2.3: MENAMPILKAN TABEL EVALUASI
-    st.subheader("Tabel Ringkasan Performa Model")
-    st.dataframe(df_hasil_eval, use_container_width=True)
-
-    # BAB 2.4: MENAMPILKAN GRAFIK MATPLOTLIB/BAR CHART
-    st.subheader("Visualisasi Perbandingan Akurasi (R²) & Galat (RMSE)")
-    fig_eval, axes_eval = plt.subplots(1, 2, figsize=(14, 5))
-
-    x_pos = np.arange(len(df_hasil_eval))
-    bar_w = 0.35
-    axes_eval[0].bar(x_pos - bar_w/2, df_hasil_eval['R2 Train'], width=bar_w, label='Train R²', color='#2980b9', alpha=0.85)
-    axes_eval[0].bar(x_pos + bar_w/2, df_hasil_eval['R2 Test'], width=bar_w, label='Test R²', color='#27ae60', alpha=0.85)
-    axes_eval[0].set_xticks(x_pos)
-    axes_eval[0].set_xticklabels(['Linear Reg', 'K-NN', 'Decision Tree', 'Random Forest'], rotation=15, fontweight='bold')
-    axes_eval[0].set_ylabel('R² Score')
-    axes_eval[0].set_title('Komparasi Akurasi (R²: Train vs Test)', fontweight='bold')
-    axes_eval[0].set_ylim(0.70, 1.02)
-    axes_eval[0].legend(loc='lower right')
-    axes_eval[0].grid(axis='y', linestyle=':')
-
-    axes_eval[1].bar(['Linear Reg', 'K-NN', 'Decision Tree', 'Random Forest'], df_hasil_eval['RMSE ($)'], color=['#e74c3c', '#f39c12', '#9b59b6', '#1abc9c'], alpha=0.85)
-    axes_eval[1].set_ylabel('RMSE ($)')
-    axes_eval[1].set_title('Komparasi Galat Rata-rata (RMSE $)', fontweight='bold')
-    axes_eval[1].grid(axis='y', linestyle=':')
-
-    st.pyplot(fig_eval)
-
-# ==============================================================================
-# HALAMAN 5: SIMULATOR PREDIKSI HARGA REAL-TIME (BAB 2.5 & BAB 2.8)
-# ==============================================================================
 def page_simulator():
     st.title("Simulator Valuasi Real-Time Harga Rumah Ames")
     st.markdown("Masukkan karakteristik rumah untuk mendapatkan estimasi harga seketika dari model terlatih.")
 
-    # Train Model Ensemble Random Forest untuk Backend Simulator
-    outlier_anomali_mask = (df_raw['Gr Liv Area'] > 4000) & (df_raw['SalePrice'] < 300000)
-    df_clean = df_raw[~outlier_anomali_mask].copy().reset_index(drop=True)
-    fitur_numerik = ["Overall Qual", "Gr Liv Area", "Total Bsmt SF", "Garage Area", "1st Flr SF", "Year Built", "Lot Area"]
-    X = df_clean[fitur_numerik]
-    y = df_clean["SalePrice"]
+    model_rf_final, model_lr_final = train_simulator_models(df_raw)
 
-    model_rf_final = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("reg", RandomForestRegressor(n_estimators=100, max_depth=15, random_state=42, n_jobs=-1))
-    ])
-    model_rf_final.fit(X, y)
+    pilihan_model = st.selectbox(
+        "Pilih Algoritma Prediksi:",
+        [
+            "Random Forest Regressor (Champion Model - Non-Linear)",
+            "Linear Regression (Pipeline Yeo-Johnson + StandardScaler + Log1p Target)"
+        ]
+    )
 
-    # BAB 2.8: CONTROL FLOW MENGGUNAKAN FORM
     with st.form(key="form_simulasi_harga"):
         st.subheader("Input Spesifikasi Properti")
         col_in1, col_in2 = st.columns(2)
@@ -825,7 +952,6 @@ def page_simulator():
             year_built = st.slider("Tahun Konstruksi Bangunan (Year Built):", 1872, 2010, 2003)
             lot_area = st.number_input("Luas Tanah (Lot Area sqft):", min_value=1000, max_value=100000, value=9500, step=100)
 
-        # BAB 2.8: FORM SUBMIT BUTTON
         submit_simulasi = st.form_submit_button(label="Jalankan Estimasi Harga Properti")
 
     if submit_simulasi:
@@ -839,13 +965,258 @@ def page_simulator():
             "Lot Area": lot_area
         }])
 
-        prediksi_val = model_rf_final.predict(data_input)[0]
+        model_aktif = model_rf_final if "Random Forest" in pilihan_model else model_lr_final
+        prediksi_val = model_aktif.predict(data_input)[0]
 
         st.success(f"### Estimasi Valuasi Harga Jual Rumah: ${prediksi_val:,.2f}")
+        st.caption(f"Diprediksi menggunakan: **{pilihan_model}**")
 
-        # Parameter Ringkasan
         st.subheader("Ringkasan Spesifikasi Input:")
         st.dataframe(data_input, use_container_width=True)
+
+
+# ==============================================================================
+# HALAMAN 4B: THE ACCURACY PARADOX & IMBALANCED CLASSIFICATION (MASALAH 13)
+# ==============================================================================
+def threshold_tuning(y_true, y_proba):
+    """Mencari threshold optimal pemaksimal F1-Score secara otomatis."""
+    thresholds = np.arange(0.05, 0.96, 0.05)
+    rows = []
+    for t in thresholds:
+        yp = (y_proba >= t).astype(int)
+        rows.append({
+            "threshold": round(float(t), 2),
+            "precision": precision_score(y_true, yp, zero_division=0),
+            "recall": recall_score(y_true, yp, zero_division=0),
+            "f1": f1_score(y_true, yp, zero_division=0),
+        })
+    df_thr = pd.DataFrame(rows)
+    best_row = df_thr.loc[df_thr["f1"].idxmax()]
+    return float(best_row["threshold"]), df_thr
+
+
+@st.cache_data
+def run_accuracy_paradox_experiment(df):
+    """Jalankan eksperimen lengkap Accuracy Paradox, Audit Leakage SMOTE, & 3 Pilar Solusi."""
+    df_cls = prepare_engineered_ames(df)
+    y_cls = (df_cls["SalePrice"] >= 450000).astype(int)
+
+    num_skewed = ["Lot Area", "Gr Liv Area", "Total Bsmt SF", "Total_SF"]
+    num_reguler = [
+        "Overall Qual", "Garage Area", "Lot Frontage",
+        "House_Age", "Remod_Age", "Full Bath", "TotRms AbvGrd", "Lot_Frontage_Missing",
+    ]
+    cat_fitur = ["Neighborhood", "Bldg Type", "Exter Qual", "Kitchen Qual"]
+    X_cls = df_cls[num_skewed + num_reguler + cat_fitur]
+
+    X_tr, X_ts, y_tr, y_ts = train_test_split(
+        X_cls, y_cls, test_size=0.2, stratify=y_cls, random_state=42
+    )
+    prep_cls = build_ames_preprocessor(num_skewed, num_reguler, cat_fitur, tree_mode=False)
+
+    # Audit Bahaya Data Leakage pada SMOTE
+    X_num_demo = df_cls[num_skewed + num_reguler].fillna(df_cls[num_skewed + num_reguler].median())
+    X_sm_leak, y_sm_leak = SMOTE(random_state=42).fit_resample(X_num_demo, y_cls)
+    X_tr_lk, X_ts_lk, y_tr_lk, y_ts_lk = train_test_split(
+        X_sm_leak, y_sm_leak, test_size=0.2, stratify=y_sm_leak, random_state=42
+    )
+    mdl_leak = Pipeline([("sc", StandardScaler()), ("lr", LogisticRegression(max_iter=1000, random_state=42))]).fit(X_tr_lk, y_tr_lk)
+    f1_smote_leaked = float(f1_score(y_ts_lk, mdl_leak.predict(X_ts_lk)))
+
+    X_tr_ok, X_ts_ok, y_tr_ok, y_ts_ok = train_test_split(
+        X_num_demo, y_cls, test_size=0.2, stratify=y_cls, random_state=42
+    )
+    mdl_clean = ImbPipeline([("sc", StandardScaler()), ("smote", SMOTE(random_state=42)), ("lr", LogisticRegression(max_iter=1000, random_state=42))]).fit(X_tr_ok, y_tr_ok)
+    f1_smote_clean = float(f1_score(y_ts_ok, mdl_clean.predict(X_ts_ok)))
+
+    # 3 Pilar Solusi
+    cv_strat = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    pipe_dummy = Pipeline([("prep", prep_cls), ("clf", DummyClassifier(strategy="most_frequent"))])
+    pipe_base = Pipeline([("prep", prep_cls), ("clf", LogisticRegression(max_iter=1000, random_state=42))])
+    pipe_under = ImbPipeline([("prep", prep_cls), ("under", RandomUnderSampler(random_state=42)), ("clf", LogisticRegression(max_iter=1000, random_state=42))])
+    pipe_smote = ImbPipeline([("prep", prep_cls), ("smote", SMOTE(random_state=42)), ("clf", LogisticRegression(max_iter=1000, random_state=42))])
+    pipe_bal_lr = Pipeline([("prep", prep_cls), ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42))])
+    pipe_bal_rf = Pipeline([("prep", prep_cls), ("clf", RandomForestClassifier(n_estimators=100, class_weight="balanced", random_state=42, n_jobs=-1))])
+
+    oof_proba_base = cross_val_predict(pipe_base, X_tr, y_tr, cv=cv_strat, method="predict_proba", n_jobs=-1)[:, 1]
+    best_thr_base, df_thr_base = threshold_tuning(y_tr, oof_proba_base)
+
+    models_cfg = [
+        ("0. Model Malas (Dummy)", pipe_dummy, 0.50),
+        ("1. Baseline LogReg (t=0.50)", pipe_base, 0.50),
+        ("2. Pilar 1a: RandomUnderSampler", pipe_under, 0.50),
+        ("3. Pilar 1b: SMOTE ImbPipeline", pipe_smote, 0.50),
+        ("4. Pilar 2a: Cost-Sens LogReg", pipe_bal_lr, 0.50),
+        ("5. Pilar 2b: Cost-Sens RF", pipe_bal_rf, 0.50),
+        (f"6. Pilar 3: Base + Thr({best_thr_base:.2f})", pipe_base, best_thr_base),
+    ]
+
+    rows = []
+    proba_dict = {}
+    for nama, mdl, thr in models_cfg:
+        mdl.fit(X_tr, y_tr)
+        proba = mdl.predict_proba(X_ts)[:, 1]
+        pred = (proba >= thr).astype(int) if thr != 0.50 else mdl.predict(X_ts)
+        tn, fp, fn, tp = confusion_matrix(y_ts, pred).ravel()
+        rows.append({
+            "Strategi / Model": nama,
+            "TN": int(tn), "FP(I)": int(fp), "FN(II)": int(fn), "TP": int(tp),
+            "Accuracy": round(float(accuracy_score(y_ts, pred)), 4),
+            "BalAcc": round(float(balanced_accuracy_score(y_ts, pred)), 4),
+            "Precision": round(float(precision_score(y_ts, pred, zero_division=0)), 4),
+            "Recall": round(float(recall_score(y_ts, pred, zero_division=0)), 4),
+            "F1": round(float(f1_score(y_ts, pred, zero_division=0)), 4),
+            "MacroF1": round(float(f1_score(y_ts, pred, average="macro", zero_division=0)), 4),
+            "ROC-AUC": round(float(roc_auc_score(y_ts, proba)), 4),
+            "PR-AUC": round(float(average_precision_score(y_ts, proba)), 4),
+        })
+        proba_dict[nama] = proba
+
+    # Uji batas sensitivitas ROC vs PR pada kelas sangat langka (Pool Area > 0 ~ 0.41%)
+    y_pool = (df_cls["Pool Area"] > 0).astype(int)
+    X_tr_p, X_ts_p, y_tr_p, y_ts_p = train_test_split(X_cls, y_pool, test_size=0.2, stratify=y_pool, random_state=42)
+    mdl_pool = Pipeline([("prep", prep_cls), ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42))]).fit(X_tr_p, y_tr_p)
+    proba_pool = mdl_pool.predict_proba(X_ts_p)[:, 1]
+
+    return {
+        "n_major": int((y_cls == 0).sum()),
+        "n_minor": int((y_cls == 1).sum()),
+        "pct_minor": float(y_cls.mean() * 100),
+        "f1_smote_leaked": f1_smote_leaked,
+        "f1_smote_clean": f1_smote_clean,
+        "best_thr_base": best_thr_base,
+        "df_thr_base": df_thr_base,
+        "df_eval": pd.DataFrame(rows),
+        "y_ts": y_ts.to_numpy(),
+        "proba_dict": proba_dict,
+        "pool_minor_pct": float(y_pool.mean() * 100),
+        "pool_roc": float(roc_auc_score(y_ts_p, proba_pool)),
+        "pool_pr": float(average_precision_score(y_ts_p, proba_pool)),
+    }
+
+
+def page_accuracy_paradox():
+    st.title(":material/balance: The Accuracy Paradox & Imbalanced Classification")
+    st.markdown(
+        "Menguji jebakan **ilusi akurasi tinggi** pada klasifikasi biner timpang (**`Is_Ultra_Luxury`: `SalePrice >= $450,000`** "
+        "tanpa memasukkan `SalePrice` ke fitur), lengkap dengan **Confusion Matrix**, **PR-AUC vs ROC-AUC**, dan **3 Pilar Solusi**."
+    )
+
+    res = run_accuracy_paradox_experiment(df_raw)
+    df_eval = res["df_eval"]
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Distribusi Kelas", f"{res['n_minor']} / {res['n_major'] + res['n_minor']}", f"{res['pct_minor']:.2f}% Minoritas")
+    m2.metric("Model Malas (Dummy Acc)", f"{df_eval.iloc[0]['Accuracy']*100:.2f}%", "Recall = 0% | BalAcc = 50%")
+    m3.metric("Champion Balanced (F1)", f"{df_eval.iloc[5]['F1']:.4f}", "Cost-Sens Random Forest")
+    m4.metric("Optimal Threshold (OOF)", f"t = {res['best_thr_base']:.2f}", "Baseline LogReg + predict_proba")
+
+    tab_ap1, tab_ap2, tab_ap3 = st.tabs([
+        ":material/analytics: 1. Ilusi Akurasi & 3 Pilar Solusi",
+        ":material/security: 2. Audit Leakage SMOTE & ROC vs PR",
+        ":material/tune: 3. Threshold Tuning Interaktif",
+    ])
+
+    with tab_ap1:
+        st.subheader("Asimetri Kerugian & Perbandingan Strategi Imbalance")
+        st.info(
+            "**Asimetri Kerugian Nyata:** **Error Tipe II (`FN`)** — rumah ultra-mewah lolos tidak terdeteksi — berisiko "
+            "*undervaluation* ratusan ribu dolar, jauh lebih mahal daripada **Error Tipe I (`FP`)** (sekadar inspeksi appraisal tambahan)."
+        )
+        st.dataframe(df_eval, use_container_width=True)
+
+        fig_ap1, ax_ap1 = plt.subplots(figsize=(12, 4.5))
+        short_names = ["Dummy\n(Malas)", "Base\n(0.50)", "Under\nSamp", "SMOTE\nPipe", "Cost\nLogReg", "Cost\nRF", f"Thr\n({res['best_thr_base']:.2f})"]
+        xp = np.arange(len(df_eval))
+        bw = 0.26
+        ax_ap1.bar(xp - bw, df_eval["Accuracy"], width=bw, label="Accuracy", color="#95a5a6")
+        ax_ap1.bar(xp, df_eval["BalAcc"], width=bw, label="Balanced Accuracy", color="#2980b9")
+        ax_ap1.bar(xp + bw, df_eval["F1"], width=bw, label="F1-Score (Minoritas)", color="#e74c3c")
+        ax_ap1.set_xticks(xp)
+        ax_ap1.set_xticklabels(short_names, fontweight="bold")
+        ax_ap1.set_ylim(0, 1.08)
+        ax_ap1.set_ylabel("Skor")
+        ax_ap1.set_title("Ilusi Accuracy vs Balanced Accuracy & F1-Score", fontweight="bold")
+        ax_ap1.legend(loc="lower right")
+        ax_ap1.grid(axis="y", linestyle=":")
+        plt.tight_layout()
+        st.pyplot(fig_ap1)
+
+    with tab_ap2:
+        st.subheader("1. Bahaya Data Leakage pada SMOTE")
+        col_lk1, col_lk2 = st.columns(2)
+        col_lk1.metric("Jalur SALAH (SMOTE sebelum Split)", f"F1 = {res['f1_smote_leaked']:.4f}", "Bocor data sintetis ke Test Set", delta_color="inverse")
+        col_lk2.metric("Jalur BENAR (ImbPipeline setelah Split)", f"F1 = {res['f1_smote_clean']:.4f}", "Evaluasi jujur 100% Test Set asli")
+
+        st.divider()
+        st.subheader("2. Mengapa PR-AUC Lebih Jujur daripada ROC-AUC?")
+        fig_roc_pr, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(13, 4.5))
+        plot_specs = [
+            ("0. Model Malas (Dummy)", "#7f8c8d"),
+            ("1. Baseline LogReg (t=0.50)", "#e67e22"),
+            ("3. Pilar 1b: SMOTE ImbPipeline", "#2980b9"),
+            ("4. Pilar 2a: Cost-Sens LogReg", "#8e44ad"),
+            ("5. Pilar 2b: Cost-Sens RF", "#27ae60"),
+        ]
+        for label_plot, color in plot_specs:
+            proba = res["proba_dict"][label_plot]
+            fpr, tpr, _ = roc_curve(res["y_ts"], proba)
+            roc_val = roc_auc_score(res["y_ts"], proba)
+            ax_roc.plot(fpr, tpr, lw=2, color=color, label=f"{label_plot.split(':')[0]} (ROC={roc_val:.3f})")
+
+            pr_p, pr_r, _ = precision_recall_curve(res["y_ts"], proba)
+            ap_val = average_precision_score(res["y_ts"], proba)
+            ax_pr.plot(pr_r, pr_p, lw=2, color=color, label=f"{label_plot.split(':')[0]} (PR={ap_val:.3f})")
+
+        ax_roc.set_xlabel("False Positive Rate (FPR)")
+        ax_roc.set_ylabel("True Positive Rate (Recall)")
+        ax_roc.set_title("ROC Curve (Titik Buta karena TN Besar)", fontweight="bold")
+        ax_roc.legend(loc="lower right", fontsize=8)
+        ax_roc.grid(True, linestyle=":")
+
+        ax_pr.set_xlabel("Recall (Sensitivitas)")
+        ax_pr.set_ylabel("Precision (Presisi)")
+        ax_pr.set_title("Precision-Recall Curve (Instrumen Jujur)", fontweight="bold")
+        ax_pr.legend(loc="lower left", fontsize=8)
+        ax_pr.grid(True, linestyle=":")
+        plt.tight_layout()
+        st.pyplot(fig_roc_pr)
+
+        st.warning(
+            f"**Uji Batas Sensitivitas Ekstrem (`Pool Area > 0`, minoritas {res['pool_minor_pct']:.2f}%):** "
+            f"`ROC-AUC` tampak tinggi sebesar **`{res['pool_roc']:.4f}`**, sedangkan `PR-AUC` langsung anjlok ke **`{res['pool_pr']:.4f}`**."
+        )
+
+    with tab_ap3:
+        st.subheader("Pilar 3: Simulasi Threshold Tuning (`predict_proba`)")
+        selected_thr = st.slider(
+            "Geser Decision Threshold pada Baseline Logistic Regression (Test Set):",
+            min_value=0.05, max_value=0.95, value=float(res["best_thr_base"]), step=0.05,
+        )
+        proba_base = res["proba_dict"]["1. Baseline LogReg (t=0.50)"]
+        pred_custom = (proba_base >= selected_thr).astype(int)
+        tn, fp, fn, tp = confusion_matrix(res["y_ts"], pred_custom).ravel()
+
+        tc1, tc2, tc3, tc4 = st.columns(4)
+        tc1.metric("True Positive (TP)", f"{tp}", f"FN (Terlewat): {fn}")
+        tc2.metric("False Positive (FP)", f"{fp}", f"TN: {tn}")
+        tc3.metric("Precision / Recall", f"{precision_score(res['y_ts'], pred_custom, zero_division=0):.3f} / {recall_score(res['y_ts'], pred_custom, zero_division=0):.3f}")
+        tc4.metric("F1-Score / BalAcc", f"{f1_score(res['y_ts'], pred_custom, zero_division=0):.3f} / {balanced_accuracy_score(res['y_ts'], pred_custom):.3f}")
+
+        fig_thr, ax_thr = plt.subplots(figsize=(10, 4))
+        df_thr_base = res["df_thr_base"]
+        ax_thr.plot(df_thr_base["threshold"], df_thr_base["precision"], marker="o", ms=3, label="Precision (OOF CV)", color="#2980b9")
+        ax_thr.plot(df_thr_base["threshold"], df_thr_base["recall"], marker="s", ms=3, label="Recall (OOF CV)", color="#27ae60")
+        ax_thr.plot(df_thr_base["threshold"], df_thr_base["f1"], marker="^", ms=4, lw=2, label="F1-Score (OOF CV)", color="#e74c3c")
+        ax_thr.axvline(x=selected_thr, color="black", linestyle="--", label=f"Threshold Pilihan t={selected_thr:.2f}")
+        ax_thr.axvline(x=0.50, color="gray", linestyle=":", label="Default t=0.50")
+        ax_thr.set_xlabel("Decision Threshold")
+        ax_thr.set_ylabel("Skor")
+        ax_thr.set_title("Trade-Off Precision vs Recall & Optimasi F1-Score", fontweight="bold")
+        ax_thr.legend(loc="best")
+        ax_thr.grid(True, linestyle=":")
+        plt.tight_layout()
+        st.pyplot(fig_thr)
 
 
 # ==============================================================================
@@ -860,6 +1231,7 @@ nav_pages = {
     "Pengolahan & Model": [
         st.Page(page_pca, title="Reduksi Dimensi (PCA)", icon=":material/scatter_plot:"),
         st.Page(page_komparasi_ml, title="Komparasi 3 Paradigma ML", icon=":material/smart_toy:"),
+        st.Page(page_accuracy_paradox, title="Accuracy Paradox & Imbalance", icon=":material/balance:"),
     ],
     "Penerapan": [
         st.Page(page_simulator, title="Simulator Prediksi Harga", icon=":material/tune:"),

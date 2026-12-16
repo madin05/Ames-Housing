@@ -1341,4 +1341,12 @@ nav_pages = {
 }
 
 pg = st.navigation(nav_pages)
+with st.sidebar:
+    st.divider()
+    st.caption(":material/group: **Anggota Kelompok**")
+    st.caption(
+        ":material/person: `241011401784` — ANDIKA SEPTA NUGRAHA\n\n"
+        ":material/person: `241011401798` — HARYA RACHMAT SUZANA\n\n"
+        ":material/person: `241011400651` — MUHAMMAD ARIF SYAHRUDIN"
+    )
 pg.run()
